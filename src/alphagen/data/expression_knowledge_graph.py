@@ -134,12 +134,13 @@ class ExpressionNode:
             "times": self.times,
             "test_ic": self.test_ic,
             "test_icir": self.test_icir,
-            "children": list(self.children),
+            "children": sorted(self.children),
+            "parent": None if self.parent is None else self.parent.payload.source,
+            "resolved_expression": str(self.payload.expression),
         }  
 
 class ExpressionKnowledgeGraph():
     def __init__(self, depth_limit: int = 5, expression_size_limit: int = 50) -> None:
-        self._nodes: Dict[str, ExpressionNode] = {}
         self._node_records: Dict[str, ExpressionNode] = {}
         # self._splitable_nodes: Set[str] = set()
         self._size = 0
@@ -149,11 +150,12 @@ class ExpressionKnowledgeGraph():
         self._expression_size_limit = expression_size_limit
     
 
-    def build_expression_node(self, expression: str, topic: str, explanation: str, length_threshold: int, ic: float = None, icir: float = None) -> Optional[ExpressionNode]:
+    def build_expression_node(self, expression: str, topic: str, explanation: str, length_threshold: int, ic: float = None, icir: float = None,
+                              resolved: Optional[Expression] = None) -> Optional[ExpressionNode]:
         if self.search(expression.strip()) is not None:
             print(f"Expression {expression} already exists in the graph, not building.")
             return self.search(expression.strip())
-        payload = self._build_payload(expression)
+        payload = self._build_payload(expression, resolved)
         if payload is None:
             print(f"Failed to build payload for expression {expression}.")
             return None
@@ -164,7 +166,7 @@ class ExpressionKnowledgeGraph():
         return expression_node
       
     def search(self, expression: str) -> Optional[ExpressionNode]:
-        return self._nodes.get(expression.strip())
+        return self._node_records.get(expression.strip())
     
     def path_to_root(self, node: ExpressionNode) -> List[ExpressionNode]:
         path = []
@@ -218,10 +220,10 @@ class ExpressionKnowledgeGraph():
     #     #     self._optimization_targets.discard(parent_node.payload.source)
     #     return True
      
-    def _build_payload(self, expression: str) -> Optional[ExpressionPayload]:
+    def _build_payload(self, expression: str, resolved: Optional[Expression] = None) -> Optional[ExpressionPayload]:
         try:
             expression_rep = expression.strip().replace("%d", "10")
-            expr_obj = self._parser.parse(expression_rep)
+            expr_obj = resolved if resolved is not None else self._parser.parse_factor(expression_rep)
             source = expression
         except (InvalidExpressionException, ValueError) as exc:
             print(f"error parsing expression {expression}: {exc}")

@@ -1,20 +1,15 @@
 from alpha_knowledge.alpha_pool import AlphaKnowledgePool
-from openai import OpenAI
-from utils.llm import OpenAIModel
-from tqdm import tqdm
 from alphagen.data.expression import *
 from alphagen_generic.features import *
 from alphagen_qlib.stock_data import StockData
 from alphagen.data.tree import ExpressionParser
 import argparse
+from datetime import date
+import random
+import numpy as np
+import torch
 import os
-from dotenv import load_dotenv
-
-# Load environment variables from .env file
-load_dotenv()
-
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
-os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
 
 from alpha_knowledge.alpha_knowledge_trainer import AlphaKnowledgeTrainer
 
@@ -51,15 +46,26 @@ INITIAL_EXPR = [
 ]
 
 def train(args):
-    os.environ["CUDA_VISIBLE_DEVICES"] = str(args.cuda)
-    # Read QLIB_PATH from environment variables
-    if args.instruments == 'sp500':
-        QLIB_PATH = os.getenv('QLIB_PATH_SP500', 'PATH/TO/data/qlib_data/us_data_qlib')
-    else:
-        QLIB_PATH = os.getenv('QLIB_PATH_CN', 'PATH/TO/.qlib/qlib_data/cn_data')
-    # Initialize StockData and target expression
-    data = StockData(instrument=args.instruments, start_time='2014-01-01', end_time='2020-12-31', qlib_path=QLIB_PATH)
-    data_test = StockData(instrument=args.instruments, start_time='2022-07-01', end_time='2025-06-30', qlib_path=QLIB_PATH)
+    torch.cuda.set_device(args.cuda)
+    torch.manual_seed(args.seed)
+    np.random.seed(args.seed)
+    random.seed(args.seed)
+    device = torch.device(f'cuda:{args.cuda}')
+    qlib_dir = args.qlib_dir or os.getenv('QLIB_PATH_SP500' if args.instruments == 'sp500' else 'QLIB_PATH_CN')
+    if not qlib_dir:
+        raise ValueError('Specify --qlib-dir or the corresponding QLIB_PATH environment variable')
+    if args.validation_only:
+        if not args.output_dir:
+            raise ValueError('--validation-only requires an explicit --output-dir')
+        if not args.train_start or not args.train_end:
+            raise ValueError('--validation-only requires explicit training dates')
+    if args.train_start and args.train_end and date.fromisoformat(args.train_start) > date.fromisoformat(args.train_end):
+        raise ValueError('Training dates must be ordered')
+    data = StockData(args.instruments, args.train_start or '2014-01-01',
+                     args.train_end or '2020-12-31', qlib_path=qlib_dir, device=device,
+                     label_horizon=20 if args.validation_only else 0)
+    data_test = None if args.validation_only else StockData(
+        args.instruments, '2022-07-01', '2025-06-30', qlib_path=qlib_dir, device=device)
     close = Feature(FeatureType.CLOSE)
     target = Ref(close, -20) / close - 1
     # expression_parser = ExpressionParser()
@@ -75,13 +81,20 @@ def train(args):
         use_semantic_similarity=args.use_semantic_similarity,
         use_edit_distance=args.use_edit_distance,
         separate_leaf_non_leaf=args.separate_leaf_non_leaf,
-        device = "cuda:0"
+        device = str(device)
     )
     trainer = AlphaKnowledgeTrainer(pool = pool, initial_expressions= INITIAL_EXPR, test_data= data_test, target= target, args=args)
     trainer.train(args)
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
+    parser.add_argument('--qlib-dir')
+    parser.add_argument('--train-start')
+    parser.add_argument('--train-end')
+    parser.add_argument('--validation-only', action='store_true')
+    parser.add_argument('--output-dir')
+    parser.add_argument('--max-requests', type=int, default=6)
+    parser.add_argument('--max-response-tokens', type=int, default=2048)
     parser.add_argument('--seed', type=int, default=0)
     parser.add_argument('--cuda', type=int, default=1)
     parser.add_argument('--instruments', type=str, default='csi300')
@@ -93,7 +106,7 @@ if __name__ == '__main__':
     parser.add_argument('--generate_num', type=int, default=5)
     parser.add_argument('--top_k', type=int, default= 15)
     parser.add_argument("--depth_decay", type=float, default=0.05)
-    parser.add_argument("--embedding_model_name", type=str, default=os.getenv("EMBEDDING_MODEL_NAME", "xxx"))
+    parser.add_argument("--embedding_model_name", type=str, default=os.getenv("EMBEDDING_MODEL_NAME", "Qwen/Qwen3-Embedding-4B"))
     parser.add_argument("--use_res_correlation", type=bool, default=True)
     parser.add_argument("--use_semantic_similarity", type=bool, default=True)
     parser.add_argument("--use_edit_distance", type=bool, default=False)

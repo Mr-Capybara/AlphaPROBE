@@ -10,6 +10,13 @@ from alphagen.data.expression_knowledge_graph import ExpressionKnowledgeGraph, E
 from alphagen.utils.correlation import batch_pearsonr
 from sentence_transformers import SentenceTransformer
 
+
+def load_embedding_model(name: str, device: str):
+    return SentenceTransformer(name, device=device,
+                               model_kwargs={'torch_dtype': 'auto'},
+                               tokenizer_kwargs={'padding_side': 'left'})
+
+
 class AlphaKnowledgePool(AlphaPool):
     def __init__(
             self,
@@ -38,13 +45,9 @@ class AlphaKnowledgePool(AlphaPool):
         self.depth_decay = depth_decay
         self.times_decay = times_decay
         self.start_times = start_times
-    #     self.embedding_model = SentenceTransformer(embedding_model_name, model_kwargs={"device_map": device},
-    # tokenizer_kwargs={"padding_side": "left"})
-
         self.use_res_correlation = use_res_correlation
         if use_semantic_similarity:
-            self.embedding_model = SentenceTransformer(embedding_model_name, model_kwargs={"device_map": device},
-    tokenizer_kwargs={"padding_side": "left"})
+            self.embedding_model = load_embedding_model(embedding_model_name, device)
             self.use_semantic_similarity = use_semantic_similarity
         else:
             self.embedding_model = None

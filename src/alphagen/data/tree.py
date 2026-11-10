@@ -1,3 +1,5 @@
+import math
+
 from alphagen.data.expression import *
 from alphagen.data.tokens import *
 
@@ -133,18 +135,26 @@ class ExpressionParser:
                 tokens.append(FeatureToken(feature_map[expr_str]))
                 return
             
-            # Check if it's a number
-            if expr_str.replace('-', '').replace('.', '').isdigit() or (expr_str.startswith('-') and expr_str[1:].replace('.', '').isdigit()):
-                num = float(expr_str)
-                # Check if the original string contains a decimal point to distinguish float from int
-                if '.' in expr_str:
-                    # It's a float, so it's a constant
-                    tokens.append(ConstantToken(num))
-                else:
-                    # It's an integer, so it's a delta time
-                    tokens.append(DeltaTimeToken(int(num)))
+            if expr_str.startswith('Constant(') and expr_str.endswith(')'):
+                value = float(expr_str[len('Constant('):-1])
+                if not math.isfinite(value):
+                    raise InvalidExpressionException('Expected a finite constant')
+                tokens.append(ConstantToken(value))
                 return
-            
+
+            if expr_str.lstrip('-').isdigit():
+                tokens.append(DeltaTimeToken(int(expr_str)))
+                return
+            try:
+                number = float(expr_str)
+            except ValueError:
+                pass
+            else:
+                if not math.isfinite(number):
+                    raise InvalidExpressionException('Expected a finite constant')
+                tokens.append(ConstantToken(number))
+                return
+
             # Check if it's a function call
             if '(' in expr_str and expr_str.endswith(')'):
                 # Extract function name and arguments
@@ -201,6 +211,19 @@ class ExpressionParser:
         for token in self.tokens:
             builder.add_token(token)
         return builder.get_tree()
+
+
+    def parse_factor(self, expr: str) -> Expression:
+        factor = self.parse(expr)
+        if not factor.is_featured:
+            raise InvalidExpressionException('A factor must use market features')
+        pending = [factor]
+        while pending:
+            node = pending.pop()
+            if isinstance(node, (RollingOperator, PairRollingOperator)) and node._delta_time < 1:
+                raise InvalidExpressionException('Factor windows and lags must be positive')
+            pending.extend(value for value in vars(node).values() if isinstance(value, Expression))
+        return factor
 
 
 class InvalidExpressionException(ValueError):

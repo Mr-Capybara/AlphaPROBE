@@ -2,23 +2,24 @@ import torch
 import numpy as np
 import json
 import os
+import time
+from pathlib import Path
+
+import httpx
 import pandas as pd
 from alpha_knowledge.alpha_pool import AlphaKnowledgePool
 from alphagen.data.expression_knowledge_graph import ExpressionKnowledgeGraph, ExpressionNode
 from alphagen.data import expression as exp_module
-from alphagen.data.tree import ExpressionParser, InvalidExpressionException
+from alphagen.data.tree import ExpressionParser
 from alphagen_qlib.stock_data import StockData
 from alphagen.utils.correlation import batch_pearsonr, batch_spearmanr, batch_ret, batch_sharpe_ratio, batch_max_drawdown
 from gan.utils.builder import exprs2tensor
 
 from typing import List, Tuple, Optional, Set, Any
-from openai import OpenAI
-from utils.llm import OpenAIModel
+from openai import OpenAI, APIError
 from utils.prompt import *
 from tqdm import tqdm
-from alphagen.data.dimension import DimensionCalculator, _is_close
 
-import re
 
 
 
@@ -433,6 +434,10 @@ class AlphaKnowledgeLogger:
         pool_path = os.path.join(self.log_dir, f'pool_{iteration}.json')
         with open(pool_path, 'w') as f:
             json.dump(pool.to_dict(), f, indent=4)
+        graph_path = Path(self.log_dir) / f'graph_{iteration}.json'
+        graph_path.write_text(json.dumps([node.as_dict() for node in graph.iter_nodes()], indent=2))
+        if self.test_data is None:
+            return
         state = pool.state
         exprs = state.get('exprs', [])
         target_test = pool._normalize_by_day(self.target.evaluate(self.test_data))
@@ -478,38 +483,81 @@ class AlphaKnowledgeTrainer:
         self.graph = ExpressionKnowledgeGraph(depth_limit = args.depth_limit, expression_size_limit=args.max_length)
         self.pool.attach_knowledge_graph(self.graph)
         for (expr, topic, explanation) in initial_expressions:
-            ic, mutic, icir = self.pool.get_ic_icir_mutics(self.parser.parse(expr.strip().replace('%d', '10')))
+            ic, mutic, icir = self.pool.get_ic_icir_mutics(self.parser.parse_factor(expr.strip().replace('%d', '10')))
 
             expression_node = self.graph.build_expression_node(expr.strip(), topic, explanation, args.max_length, ic, icir)
             if expression_node is None:
                 print(f"Initial expression {expr} is invalid, skipping.")
                 continue
-            res = self.pool.try_new_expr(self.parser.parse(expr.replace('%d', '10')), topic, explanation, expression_node)
+            res = self.pool.try_new_expr(self.parser.parse_factor(expr.replace('%d', '10')), topic, explanation, expression_node)
             if res:
-                inserted = self.graph.insert(expression_node=expression_node, parent_node=None)
-                if inserted:
-                    node = self.graph.search(expr.strip())
-                    # if node is not None:
-                    #     self.pool.register_expression_node(node)
-        ##TODO: set your model name
-        model_name = "your_model_name"
+                self.graph.insert(expression_node=expression_node, parent_node=None)
+        self.model_name = os.getenv("ALPHAPROBE_MODEL") or os.getenv("OPENAI_MODEL_NAME")
+        endpoint = os.getenv("OPENAI_BASE_URL")
+        key = os.getenv("OPENAI_API_KEY")
+        if not all((self.model_name, endpoint, key)):
+            raise ValueError('Set ALPHAPROBE_MODEL, OPENAI_BASE_URL and OPENAI_API_KEY')
+        if args.max_requests < 1 or args.max_response_tokens < 1:
+            raise ValueError('Request and response token limits must be positive')
+        self.request_count = 0
+        self.candidates_evaluated = 0
+        self.max_requests = args.max_requests
+        model_name = self.model_name.replace('/', '_')
         log_dir = os.path.join(
         'data/knowledge_logs',
         f'pool_{args.pool_capacity}',
         f'kg_dag_and_bayesian_icir_and_mutl_new_no_decay_{model_name}_{args.generate_num}_{args.instruments}_{args.temp}_{args.depth_limit}_{args.max_length}_{args.ic_mut_threshold}_{args.pool_capacity}_{args.search_time}_{args.ic_threshold}_{args.use_res_correlation}_{args.use_semantic_similarity}_{args.use_edit_distance}_{args.separate_leaf_non_leaf}_{args.icir_decay_threshold}_{args.times_decay}_{args.depth_decay}')
 
+        log_dir = args.output_dir or log_dir
         os.makedirs(log_dir, exist_ok=True)
+        self.request_log = Path(log_dir) / "requests.jsonl"
+        self.request_log.write_text("")
         self.logger = AlphaKnowledgeLogger(test_data, target, log_dir, args)
-        ## TODO: set your api key and base url in environment variables
         self.client = OpenAI(
-            api_key=os.getenv("OPENAI_API_KEY", ""),
-            base_url=os.getenv("OPENAI_BASE_URL", "")
+            api_key=key, base_url=endpoint, max_retries=0, timeout=90,
+            http_client=httpx.Client(follow_redirects=False, timeout=90),
         )
-        self.model = OpenAIModel(model_name,"", 400000)
-    
 
-## qwen3-235b-a22b-thinking-2507 deepseek-r1
-    
+    def _generate(self, prompt, parent, args):
+        self.request_count += 1
+        start = time.monotonic()
+        record = {'attempt': self.request_count, 'model': self.model_name, 'parent': parent,
+                  'temperature': args.temp, 'max_tokens': args.max_response_tokens}
+        try:
+            response = self.client.chat.completions.create(
+                model=self.model_name,
+                messages=[{'role':'system','content':PROMPT_HEAD}, {'role':'user','content':prompt}],
+                temperature=args.temp, top_p=1, max_tokens=args.max_response_tokens,
+            )
+            choice = response.choices[0]
+            record['usage'] = response.usage.model_dump() if response.usage else None
+            record['finish_reason'] = choice.finish_reason
+            content = (choice.message.content or '').strip()
+            if content.startswith('```'):
+                content = content.partition('\n')[2].removesuffix('```').strip()
+            payload = json.loads(content)
+            expressions = payload['expressions_fixed']
+            explanations = payload['explanations']
+            if not all(isinstance(values, list) and len(values) == args.generate_num
+                       and all(isinstance(value, str) for value in values)
+                       for values in (expressions, explanations)):
+                raise ValueError('Invalid candidate arrays')
+            record['status'] = 'ok'
+            record['expressions'] = expressions
+            return zip(expressions, explanations)
+        except APIError as exc:
+            record['status'] = type(exc).__name__
+            record['http_status'] = getattr(exc, 'status_code', None)
+            raise RuntimeError(f"Model request failed: {record['status']} (HTTP {record['http_status']})") from None
+        except (ValueError, KeyError, IndexError, TypeError):
+            record['status'] = 'invalid_response'
+            print('Model response did not match the formula JSON schema')
+            return ()
+        finally:
+            record['seconds'] = round(time.monotonic() - start, 3)
+            with self.request_log.open('a') as f:
+                f.write(json.dumps(record) + '\n')
+
     def _train_one_iteration(self, step: int, args: Any):
 
         def build_traces(paths: List[ExpressionNode]) -> str:
@@ -537,26 +585,13 @@ class AlphaKnowledgeTrainer:
             traces = build_traces(paths)
             topic = node.topic
             generation_prompt = PROMPT_FEATURES_AND_OPERATORS + PROMPT_GENERARTION.format(topic=topic, expressions=node.payload.source, traces=traces, num =args.generate_num, explanations = node.description)
-            res, _ = self.model.chat_generate(self.client, system_prompt = PROMPT_HEAD, user_prompt = generation_prompt, temperature = args.temp)
-            try:
-                # print(res)
-                json_res = json.loads(res)
-                assert len(json_res["expressions_fixed"]) == args.generate_num
-                assert len(json_res["explanations"]) == args.generate_num
-            except (json.JSONDecodeError, AssertionError) as exc:
-                print(f"Failed to parse JSON response or invalid number of expressions/explanations: {exc}")
-                pattern = re.compile(r'```(?:json)?\s*(\{[\s\S]*?\})\s*```|\{([\s\S]*?)\}',re.MULTILINE)
-                for match in pattern.finditer(res):
-                    candidate = match.group(1) or f'{{{match.group(2)}}}'
-                try:
-                    json_res = json.loads(candidate)
-                except (json.JSONDecodeError, AssertionError) as exc:
-                    print(f"Failed to candidate {candidate}: {exc}")
-                    continue
+            if self.request_count >= self.max_requests:
+                break
+            candidates = self._generate(generation_prompt, node.payload.source, args)
             parent_ic, parent_icir, parent_mut = self.pool.get_ic_icir_mutics(expr=parent_expr)
-            for i in range(args.generate_num):
-                raw_expr = json_res["expressions"][i]
-                explanation = json_res["explanations"][i]
+            if parent_mut is None or not np.size(parent_mut):
+                continue
+            for raw_expr, explanation in candidates:
                 if self.graph.search(raw_expr.strip()) is not None:
                     node = self.graph.search(raw_expr.strip())
                     expr = node.payload.expression
@@ -583,9 +618,9 @@ class AlphaKnowledgeTrainer:
                     for w in used_windows:
                         expr_ = raw_expr.replace("%d", str(w))
                         try:
-                            expr_obj = self.parser.parse(expr_)
+                            expr_obj = self.parser.parse_factor(expr_)
                             ic = self.pool.get_ic(expr_obj)
-                        except (InvalidExpressionException, ValueError) as exc:
+                        except (ValueError, exp_module.OutOfDataRangeError) as exc:
                             print(f"Expression {expr_} is invalid: {exc}")
                             ic = None
                         
@@ -594,18 +629,26 @@ class AlphaKnowledgeTrainer:
                             max_windows = w
                     expr_ = raw_expr.replace("%d", str(max_windows))
                     try:
-                        expr_obj = self.parser.parse(expr_)
-                    except (InvalidExpressionException, ValueError) as exc:
+                        expr_obj = self.parser.parse_factor(expr_)
+                    except (ValueError, exp_module.OutOfDataRangeError) as exc:
                         print(f"Expression {expr_} is invalid: {exc}")
                 else:
                     try:
-                        expr_obj = self.parser.parse(raw_expr)
+                        expr_obj = self.parser.parse_factor(raw_expr)
                         max_ic = self.pool.get_ic(expr_obj)
-                    except (InvalidExpressionException, ValueError) as exc:
+                    except (ValueError, exp_module.OutOfDataRangeError) as exc:
                         print(f"Expression {raw_expr} is invalid: {exc}")
                 if expr_obj is not None:
-                    ic, icir, mut_ics = self.pool.get_ic_icir_mutics(expr_obj)
-                    expression_node = self.graph.build_expression_node(raw_expr.strip(), topic, explanation, args.max_length, np.abs(ic), np.abs(icir))
+                    try:
+                        ic, icir, mut_ics = self.pool.get_ic_icir_mutics(expr_obj)
+                    except exp_module.OutOfDataRangeError:
+                        continue
+                    self.candidates_evaluated += 1
+                    if ic is None or icir is None or mut_ics is None or not np.isfinite([ic, icir]).all():
+                        continue
+                    expression_node = self.graph.build_expression_node(
+                        raw_expr.strip(), topic, explanation, args.max_length,
+                        np.abs(ic), np.abs(icir), resolved=expr_obj)
                     if expression_node is None:
                         print(f"Generated expression {raw_expr} is invalid, skipping.")
                         continue
@@ -632,5 +675,11 @@ class AlphaKnowledgeTrainer:
         for it in range(iter_times):
             print(f"=== Iteration {it+1}/{iter_times} ===")
             self._train_one_iteration(step=it + 1, args=args)
-            if (it + 1) % args.log_freq == 0 or it == iter_times - 1:
-                self._log_status(it + 1, args)   
+            if (it + 1) % args.log_freq == 0 or it == iter_times - 1 or self.request_count >= self.max_requests:
+                self._log_status(it + 1, args)
+            if self.request_count >= self.max_requests:
+                break
+        summary = {'requests': self.request_count, 'candidates_evaluated': self.candidates_evaluated,
+                   'accepted_children': sum(node.parent is not None for node in self.graph.iter_nodes()),
+                   'pool_size': self.pool.size}
+        (Path(self.logger.log_dir) / 'search.json').write_text(json.dumps(summary, indent=2) + '\n')
