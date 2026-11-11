@@ -502,6 +502,14 @@ class AlphaKnowledgeTrainer:
         self.request_count = 0
         self.candidates_evaluated = 0
         self.max_requests = args.max_requests
+        self.cost_cny_upper = 0.0
+        self.budget_exhausted = False
+        self.stop_reason = None
+        self.max_cost_cny = args.max_cost_cny
+        if self.max_cost_cny is not None:
+            from urllib.parse import urlsplit
+            if self.max_cost_cny <= 0 or self.model_name != 'deepseek-flash' or urlsplit(endpoint).hostname != 'api.deepseek.com':
+                raise ValueError('Cost cap requires positive CNY budget and the verified official Flash endpoint')
         model_name = self.model_name.replace('/', '_')
         log_dir = os.path.join(
         'data/knowledge_logs',
@@ -519,10 +527,23 @@ class AlphaKnowledgeTrainer:
         )
 
     def _generate(self, prompt, parent, args):
+        prompt_bytes = len((PROMPT_HEAD + prompt).encode('utf-8'))
+        # UTF-8 bytes plus message overhead is a conservative token upper bound.
+        reserved_cost = ((prompt_bytes + 256) * 2.0 + args.max_response_tokens * 8.0) / 1_000_000
+        if self.max_cost_cny is not None and (
+                prompt_bytes > args.max_prompt_bytes or self.cost_cny_upper + reserved_cost > self.max_cost_cny):
+            self.budget_exhausted = True
+            self.stop_reason = 'prompt_limit' if prompt_bytes > args.max_prompt_bytes else 'cost_limit'
+            print('Stopping before request: conservative cost or prompt bound reached', flush=True)
+            return ()
         self.request_count += 1
+        # If a failed request has no usage receipt, conservatively charge the reservation.
+        if self.max_cost_cny is not None:
+            self.cost_cny_upper += reserved_cost
         start = time.monotonic()
         record = {'attempt': self.request_count, 'model': self.model_name, 'parent': parent,
-                  'temperature': args.temp, 'max_tokens': args.max_response_tokens}
+                  'temperature': args.temp, 'max_tokens': args.max_response_tokens,
+                  'reserved_cost_cny': reserved_cost, 'pricing_source': 'https://api-docs.deepseek.com/zh-cn/quick_start/pricing/'}
         try:
             response = self.client.chat.completions.create(
                 model=self.model_name,
@@ -531,6 +552,13 @@ class AlphaKnowledgeTrainer:
             )
             choice = response.choices[0]
             record['usage'] = response.usage.model_dump() if response.usage else None
+            record['response_model'] = response.model
+            if response.usage is not None:
+                billed_upper = (response.usage.prompt_tokens * 2.0 + response.usage.completion_tokens * 8.0) / 1_000_000
+                record['cost_cny_upper'] = billed_upper
+                if self.max_cost_cny is not None:
+                    self.cost_cny_upper += billed_upper - reserved_cost
+            record['cumulative_cost_cny_upper'] = self.cost_cny_upper
             record['finish_reason'] = choice.finish_reason
             content = (choice.message.content or '').strip()
             if content.startswith('```'):
@@ -555,6 +583,7 @@ class AlphaKnowledgeTrainer:
             return ()
         finally:
             record['seconds'] = round(time.monotonic() - start, 3)
+            record['cumulative_cost_cny_upper'] = self.cost_cny_upper
             with self.request_log.open('a') as f:
                 f.write(json.dumps(record) + '\n')
 
@@ -585,7 +614,7 @@ class AlphaKnowledgeTrainer:
             traces = build_traces(paths)
             topic = node.topic
             generation_prompt = PROMPT_FEATURES_AND_OPERATORS + PROMPT_GENERARTION.format(topic=topic, expressions=node.payload.source, traces=traces, num =args.generate_num, explanations = node.description)
-            if self.request_count >= self.max_requests:
+            if self.request_count >= self.max_requests or self.budget_exhausted:
                 break
             candidates = self._generate(generation_prompt, node.payload.source, args)
             parent_ic, parent_icir, parent_mut = self.pool.get_ic_icir_mutics(expr=parent_expr)
@@ -677,9 +706,12 @@ class AlphaKnowledgeTrainer:
             self._train_one_iteration(step=it + 1, args=args)
             if (it + 1) % args.log_freq == 0 or it == iter_times - 1 or self.request_count >= self.max_requests:
                 self._log_status(it + 1, args)
-            if self.request_count >= self.max_requests:
+            if self.request_count >= self.max_requests or self.budget_exhausted:
                 break
         summary = {'requests': self.request_count, 'candidates_evaluated': self.candidates_evaluated,
                    'accepted_children': sum(node.parent is not None for node in self.graph.iter_nodes()),
-                   'pool_size': self.pool.size}
+                   'pool_size': self.pool.size, 'cost_cny_upper': self.cost_cny_upper,
+                   'cost_cap_cny': self.max_cost_cny, 'budget_exhausted': self.budget_exhausted,
+                   'iterations_completed': it + 1,
+                   'stop_reason': self.stop_reason or ('request_limit' if self.request_count >= self.max_requests else 'iterations')}
         (Path(self.logger.log_dir) / 'search.json').write_text(json.dumps(summary, indent=2) + '\n')

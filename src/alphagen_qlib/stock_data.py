@@ -1,3 +1,4 @@
+import os
 from typing import List, Union, Optional, Tuple, Dict
 from enum import IntEnum
 import numpy as np
@@ -97,6 +98,9 @@ class StockData:
         return result
 
     def _get_data(self) -> Tuple[torch.Tensor, pd.Index, pd.Index]:
+        if os.environ.get('ALPHAX_PROTOCOL') == 'plan8-v1':
+            from alphax_benchmark.data import load_stock_data
+            return load_stock_data(self)
         features = ['$' + f.name.lower() for f in self._features]
         if self.raw and self.freq == 'day':
             features = change_to_raw(features)

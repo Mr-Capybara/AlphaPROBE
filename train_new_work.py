@@ -68,6 +68,9 @@ def train(args):
         args.instruments, '2022-07-01', '2025-06-30', qlib_path=qlib_dir, device=device)
     close = Feature(FeatureType.CLOSE)
     target = Ref(close, -20) / close - 1
+    if os.environ.get('ALPHAX_PROTOCOL') == 'plan8-v1':
+        from alphax_benchmark.data import target as benchmark_target
+        target = benchmark_target(target)
     # expression_parser = ExpressionParser()
     pool = AlphaKnowledgePool(
         capacity=args.pool_capacity,
@@ -95,6 +98,8 @@ if __name__ == '__main__':
     parser.add_argument('--output-dir')
     parser.add_argument('--max-requests', type=int, default=6)
     parser.add_argument('--max-response-tokens', type=int, default=2048)
+    parser.add_argument('--max-cost-cny', type=float)
+    parser.add_argument('--max-prompt-bytes', type=int, default=16000)
     parser.add_argument('--seed', type=int, default=0)
     parser.add_argument('--cuda', type=int, default=1)
     parser.add_argument('--instruments', type=str, default='csi300')

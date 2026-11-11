@@ -302,6 +302,9 @@ def run(args):
     # 1. Define Target and Load Data
     close = Feature(FeatureType.CLOSE)
     target = Ref(close, -args.label_days) / close - 1
+    if os.environ.get('ALPHAX_PROTOCOL') == 'plan8-v1':
+        from alphax_benchmark.data import target as benchmark_target
+        target = benchmark_target(target)
     return_target = Ref(close, -1) / close - 1
 
     train_end_time = f'{args.train_end_year}-12-31'
@@ -311,6 +314,11 @@ def run(args):
     test_end_time = f'{args.train_end_year + 5}-06-30'
     if args.validation_only:
         valid_end_time = f'{args.train_end_year + 1}-12-31'
+    if os.environ.get('ALPHAX_PROTOCOL') == 'plan8-v1':
+        from alphax_benchmark.data import evaluation_interval
+        valid_start_time, valid_end_time = evaluation_interval(valid_start_time, valid_end_time)
+        if not args.validation_only or args.label_days != 20:
+            raise ValueError('PLAN8 adaptive evaluation requires validation-only and 20-day labels')
     stock_options = dict(qlib_path=qlib_dir, device=device,
                          label_horizon=args.label_days if args.validation_only else 0)
     data_all = StockData(args.instruments, args.history_start,
@@ -485,6 +493,15 @@ def run(args):
         tgt_test_ret = ret_tgt_tensor[start_day + data_valid.n_days :, :, 0]
         
         # Calculate metrics
+        if os.environ.get('ALPHAX_PROTOCOL') == 'plan8-v1':
+            from alphax_benchmark.data import export_prediction
+            score = export_prediction(pred_valid, data_valid, args.output_dir)
+            Path(args.output_dir, 'combination.json').write_text(json.dumps({
+                'selected_factor_counts': factor_counts, 'native_shift': shift,
+                'native_combination': 'adaptive_lstsq', 'pool_formulas': len(expressions),
+                'ic': score['ic'], 'rank_ic': score['rank_ic']}, indent=2) + '\n')
+            print(json.dumps({'common_ic': score['ic'], 'common_rank_ic': score['rank_ic']}))
+            return
         valid_results, _ = get_tensor_metrics(pred_valid.to(device), tgt_valid.to(device), tgt_valid_ret.to(device))
         if args.validation_only:
             all_dates = data_all._dates[data_all.max_backtrack_days:-data_all.max_future_days]
