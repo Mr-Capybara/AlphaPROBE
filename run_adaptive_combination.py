@@ -18,114 +18,39 @@ from gan.utils.builder import exprs2tensor
 
 
 def remove_linearly_dependent_rows(x, y, to_pred, tol=1e-10):
-    """
-    Remove linearly dependent rows using efficient rank detection for speed.
-    
-    Args:
-        x: Training factor matrix (n_samples, n_factors)
-        y: Target matrix (n_samples, n_targets)
-        to_pred: Prediction factor matrix (n_stocks, n_factors)
-        tol: Tolerance for linear independence
-    
-    Returns:
-        x_filtered: Filtered training matrix
-        y_filtered: Filtered target matrix  
-        to_pred: Original prediction matrix (unchanged)
-        selected_rows: List of selected row indices
-    """
-    if x.shape[0] <= x.shape[1]:
-        # If we have fewer samples than features, keep all samples
-        return x, y, to_pred, list(range(x.shape[0]))
-    
-    # For efficiency, only check for linear dependence if we have many more samples than features
-    # This is the common case where linear dependence in rows matters
-    sample_ratio = x.shape[0] / x.shape[1]
-    
-    if sample_ratio < 5:  # Not enough samples to worry about row dependence
-        return x, y, to_pred, list(range(x.shape[0]))
-    
-    try:
-        # Use SVD on transposed matrix to find rank efficiently
-        U, S, Vh = torch.linalg.svd(x.T, full_matrices=False)
-        
-        # Effective rank based on singular values
-        rank = torch.sum(S > tol * S[0]).item()
-        
-        if rank >= min(x.shape[0], x.shape[1]):
-            # Matrix is full rank, no need to remove rows
-            return x, y, to_pred, list(range(x.shape[0]))
-        
-        # If rank deficient, use QR decomposition to find independent rows
-        Q, R = torch.linalg.qr(x.T, mode='reduced')
-        diag_R = torch.diagonal(R, dim1=-2, dim2=-1)
-        pivot_mask = torch.abs(diag_R) > tol
-        
-        if not torch.any(pivot_mask):
-            selected_rows = [0]
-        else:
-            selected_rows = torch.where(pivot_mask)[0].tolist()
-            if len(selected_rows) == 0:
-                selected_rows = [0]
-                
-    except:
-        # If SVD/QR fails, keep all rows
-        return x, y, to_pred, list(range(x.shape[0]))
-    
-    # Filter matrices
-    x_filtered = x[selected_rows]
-    y_filtered = y[selected_rows] if y is not None else None
-    
-    return x_filtered, y_filtered, to_pred, selected_rows
+    """Keep all observations: dependent rows still contribute to least squares."""
+    return x, y, to_pred, list(range(x.shape[0]))
 
 
 def remove_linearly_dependent_cols(x, to_pred, tol=1e-10):
+    """Keep the full design; numerical rank is handled by the solver."""
+    return x, to_pred, list(range(x.shape[1]))
+
+
+def fit_least_squares(x, y, to_pred, tol=1e-10):
+    """Unregularized minimum-norm least squares, QR + small SVD in float64.
+
+    Uses every finite observation and every selected factor (including the
+    intercept). The relative singular-value cutoff is frozen at 1e-10 in PLAN9.
+    QR avoids materializing a second tall SVD matrix on the GPU.
     """
-    Remove linearly dependent columns (factors) using QR decomposition with pivoting for speed.
-    
-    Args:
-        x: Training factor matrix (n_samples, n_factors)
-        to_pred: Prediction factor matrix (n_stocks, n_factors)
-        tol: Tolerance for linear independence
-    
-    Returns:
-        x_filtered: Filtered training matrix
-        to_pred_filtered: Filtered prediction matrix
-        selected_factors: List of selected factor indices
-    """
-    if x.shape[1] <= 1:
-        return x, to_pred, list(range(x.shape[1]))
-    
-    # Use SVD for more robust rank detection (faster than iterative QR)
-    try:
-        U, S, Vh = torch.linalg.svd(x, full_matrices=False)
-        
-        # Find columns corresponding to significant singular values
-        rank = torch.sum(S > tol * S[0]).item()  # Relative tolerance
-        
-        if rank == 0:
-            selected_factors = [0]
-        else:
-            # Use the first 'rank' columns as they correspond to largest singular values
-            selected_factors = list(range(min(rank, x.shape[1])))
-            
-    except:
-        # Fallback to QR decomposition if SVD fails
-        Q, R = torch.linalg.qr(x, mode='reduced')
-        diag_R = torch.diagonal(R, dim1=-2, dim2=-1)
-        pivot_mask = torch.abs(diag_R) > tol
-        
-        if not torch.any(pivot_mask):
-            selected_factors = [0]
-        else:
-            selected_factors = torch.where(pivot_mask)[0].tolist()
-            if len(selected_factors) == 0:
-                selected_factors = [0]
-    
-    # Filter matrices
-    x_filtered = x[:, selected_factors]
-    to_pred_filtered = to_pred[:, selected_factors]
-    
-    return x_filtered, to_pred_filtered, selected_factors
+    if not len(x) or not torch.isfinite(x).all() or not torch.isfinite(y).all():
+        raise ValueError("Least squares requires nonempty finite observations")
+    x64, y64 = x.double(), y.double()
+    q, r = torch.linalg.qr(x64, mode="reduced")
+    u, singular, vh = torch.linalg.svd(r, full_matrices=False)
+    keep = singular > tol * singular[0]
+    inverse = torch.zeros_like(singular)
+    inverse[keep] = singular[keep].reciprocal()
+    coef = vh.T @ (inverse[:, None] * (u.T @ (q.T @ y64)))
+    prediction = (to_pred.double() @ coef).to(to_pred.dtype)
+    rank = int(keep.sum().item())
+    # Diagnose the old prefix-column selection without dropping any samples.
+    prefix_rank = int(torch.linalg.matrix_rank(r[:, :rank], atol=0., rtol=tol).item()) if rank else 0
+    return prediction, {"samples": len(x), "columns": x.shape[1], "rank": rank,
+                        "rank_deficient": rank < x.shape[1],
+                        "legacy_prefix_loses_span": prefix_rank < rank,
+                        "solver": "float64_qr_svd", "relative_tolerance": tol}
 
 
 def calculate_vif(x):
@@ -389,6 +314,7 @@ def run(args):
         # 4. Main adaptive combination loop
         pred_list = []
         factor_counts = []
+        solver_diagnostics = []
         shift = args.label_days + 1  # To avoid lookahead bias
         
         valid_test_days = data_valid.n_days + (data_test.n_days if data_test is not None else 0)
@@ -434,7 +360,7 @@ def run(args):
             x = x.reshape(-1, x.shape[-1])
             
             # Filter out NaNs
-            valid_mask = torch.isfinite(y)[:, 0]
+            valid_mask = torch.isfinite(y).all(dim=1) & torch.isfinite(x).all(dim=1)
             y = y[valid_mask]
             x = x[valid_mask]
             
@@ -454,17 +380,10 @@ def run(args):
             ones_pred = torch.ones_like(to_pred[..., 0:1])
             to_pred = torch.cat([to_pred, ones_pred], dim=-1)
             
-            # Train regression and predict with improved stability
-            try:
-                # Check condition number before solving
-                coef = torch.linalg.lstsq(x, y).solution
-                
-                pred = to_pred @ coef
-                
-            except Exception as e:
-                print(f"Warning: Regression failed with error {e}, using zero prediction")
-                # Handle singular matrix case
-                pred = torch.zeros_like(to_pred[:, 0:1])
+            # Preserve every selected factor and every valid observation.
+            pred, diagnostic = fit_least_squares(x, y, to_pred, tol=args.linear_dep_tol)
+            diagnostic["day_index"] = cur
+            solver_diagnostics.append(diagnostic)
 
             pred_list.append(pred[:, 0])
             
@@ -498,6 +417,7 @@ def run(args):
             score = export_prediction(pred_valid, data_valid, args.output_dir)
             Path(args.output_dir, 'combination.json').write_text(json.dumps({
                 'selected_factor_counts': factor_counts, 'native_shift': shift,
+                'solver_diagnostics': solver_diagnostics,
                 'native_combination': 'adaptive_lstsq', 'pool_formulas': len(expressions),
                 'ic': score['ic'], 'rank_ic': score['rank_ic']}, indent=2) + '\n')
             print(json.dumps({'common_ic': score['ic'], 'common_rank_ic': score['rank_ic']}))
