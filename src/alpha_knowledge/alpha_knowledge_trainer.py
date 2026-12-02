@@ -530,20 +530,20 @@ class AlphaKnowledgeTrainer:
         prompt_bytes = len((PROMPT_HEAD + prompt).encode('utf-8'))
         # UTF-8 bytes plus message overhead is a conservative token upper bound.
         reserved_cost = ((prompt_bytes + 256) * 2.0 + args.max_response_tokens * 8.0) / 1_000_000
-        if self.max_cost_cny is not None and (
-                prompt_bytes > args.max_prompt_bytes or self.cost_cny_upper + reserved_cost > self.max_cost_cny):
+        if (prompt_bytes > args.max_prompt_bytes or
+                (self.max_cost_cny is not None and self.cost_cny_upper + reserved_cost > self.max_cost_cny)):
             self.budget_exhausted = True
             self.stop_reason = 'prompt_limit' if prompt_bytes > args.max_prompt_bytes else 'cost_limit'
             print('Stopping before request: conservative cost or prompt bound reached', flush=True)
             return ()
         self.request_count += 1
         # If a failed request has no usage receipt, conservatively charge the reservation.
-        if self.max_cost_cny is not None:
-            self.cost_cny_upper += reserved_cost
+        self.cost_cny_upper += reserved_cost
         start = time.monotonic()
         record = {'attempt': self.request_count, 'model': self.model_name, 'parent': parent,
                   'temperature': args.temp, 'max_tokens': args.max_response_tokens,
-                  'reserved_cost_cny': reserved_cost, 'pricing_source': 'https://api-docs.deepseek.com/zh-cn/quick_start/pricing/'}
+                  'reserved_cost_cny': reserved_cost, 'cost_cap_cny': self.max_cost_cny,
+                  'pricing_verified_current': False, 'actual_billed_cny': None, 'estimate_basis': 'historical reference token rates; not an invoice', 'pricing_source': 'https://api-docs.deepseek.com/zh-cn/quick_start/pricing/'}
         try:
             response = self.client.chat.completions.create(
                 model=self.model_name,
@@ -556,8 +556,7 @@ class AlphaKnowledgeTrainer:
             if response.usage is not None:
                 billed_upper = (response.usage.prompt_tokens * 2.0 + response.usage.completion_tokens * 8.0) / 1_000_000
                 record['cost_cny_upper'] = billed_upper
-                if self.max_cost_cny is not None:
-                    self.cost_cny_upper += billed_upper - reserved_cost
+                self.cost_cny_upper += billed_upper - reserved_cost
             record['cumulative_cost_cny_upper'] = self.cost_cny_upper
             record['finish_reason'] = choice.finish_reason
             content = (choice.message.content or '').strip()
@@ -712,6 +711,7 @@ class AlphaKnowledgeTrainer:
                    'accepted_children': sum(node.parent is not None for node in self.graph.iter_nodes()),
                    'pool_size': self.pool.size, 'cost_cny_upper': self.cost_cny_upper,
                    'cost_cap_cny': self.max_cost_cny, 'budget_exhausted': self.budget_exhausted,
+                   'pricing_verified_current': False, 'actual_billed_cny': None,
                    'iterations_completed': it + 1,
                    'stop_reason': self.stop_reason or ('request_limit' if self.request_count >= self.max_requests else 'iterations')}
         (Path(self.logger.log_dir) / 'search.json').write_text(json.dumps(summary, indent=2) + '\n')
